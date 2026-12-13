@@ -159,6 +159,26 @@ export interface NodeLiveState {
   delta?: string;
 }
 
+export interface ToolCallLive {
+  /** Correlates a `toolCall` event with its `toolResult`. */
+  call_id: string;
+  node_id: string;
+  name: string;
+  arguments: unknown;
+  /** null = still pending; true/false = result received. */
+  ok: boolean | null;
+  summary?: string;
+}
+
+export interface FileDiffLive {
+  node_id: string;
+  path: string;
+  is_new_file: boolean;
+  before_content: string;
+  after_content: string;
+  unified_diff: string;
+}
+
 // ---- WebSocket event union (type tag camelCase, fields snake_case) ----
 
 export type OrchEvent =
@@ -195,4 +215,18 @@ export type OrchEvent =
   | { type: "sessionStateChanged"; session_id: string; crew: string; summary?: string }
   | { type: "externalRequestStarted"; source: string; model: string; prompt: string }
   | { type: "externalRequestFinished"; source: string; ok: boolean; tokens: number }
+  | { type: "routeCompleted"; role: string; provider: string; model: string; tokens: number; latency_ms: number; cost_usd: number; task?: string }
+  | { type: "thought"; node_id: string; delta: string }
+  | { type: "contentDelta"; node_id: string; delta: string }
+  | { type: "toolCall"; node_id: string; call_id: string; name: string; arguments: unknown }
+  | { type: "toolResult"; node_id: string; call_id: string; name: string; ok: boolean; summary: string }
+  | {
+      type: "fileDiff";
+      node_id: string;
+      path: string;
+      is_new_file: boolean;
+      before_content: string;
+      after_content: string;
+      unified_diff: string;
+    }
   | { type: "log"; level: string; message: string };

@@ -11,13 +11,17 @@ pub mod control;
 pub mod db;
 pub mod events;
 pub mod git_tracker;
+pub mod harness;
 pub mod lock_manager;
 pub mod mcp_hub;
 pub mod optimize;
 pub mod pipeline;
+pub mod pi_bridge;
 pub mod providers;
 pub mod router;
+pub mod reasoning;
 pub mod server;
+pub mod sse;
 pub mod tools;
 
 use db::Db;
@@ -61,6 +65,9 @@ pub struct Engine {
     pub providers: Providers,
     pub mcp: McpHub,
     pub skills_dir: PathBuf,
+    /// Shared swarm read/write ledger (jcode-style stale-read invalidation +
+    /// per-file write mutexes) used by the native harness file tools.
+    pub ledger: harness::ledger::WorkspaceLedger,
     pub server: tokio::sync::Mutex<ServerControl>,
     pub current_session: tokio::sync::Mutex<String>,
     pub bus: EventBus,
@@ -309,7 +316,9 @@ fn engine_from(database: db::Db, skills_dir: PathBuf) -> Arc<Engine> {
     let initial_session =
         database.latest_session_id().unwrap_or_else(|| "katana-main".to_string());
 
-    let bus = EventBus::new(512);
+    // 8192: per-token ContentDelta/Thought events flow through this bus during
+    // long generations; 512 overflowed and lagging receivers dropped events.
+    let bus = EventBus::new(8192);
     // Desktop operator emits BreakpointPaused/NodeStatus over the shared bus.
     desktop_operator::init_bus(&bus);
     // Lock manager broadcasts LocksUpdated over the same bus.
@@ -319,6 +328,7 @@ fn engine_from(database: db::Db, skills_dir: PathBuf) -> Arc<Engine> {
         providers: Providers::new(),
         mcp: McpHub::new(),
         skills_dir,
+        ledger: harness::ledger::WorkspaceLedger::default(),
         server: tokio::sync::Mutex::new(ServerControl {
             shutdown_tx: None,
             handle: None,

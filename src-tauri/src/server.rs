@@ -10,12 +10,12 @@ use crate::{compute_session_status, control, Engine};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
@@ -29,6 +29,42 @@ fn max_tool_rounds(db: &crate::db::Db) -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(DEFAULT_TOOL_ROUNDS)
         .clamp(1, 20)
+}
+
+/// CORS lockdown: only loopback + Tauri webview origins may drive this API.
+/// The gateway serves the Studio UI / CLI monitor on localhost; a remote web
+/// page must not be able to trigger pipeline runs, file writes, or the kill
+/// switch. Any origin that is not an explicit loopback host or a known Tauri
+/// webview origin gets no CORS headers (the browser blocks the response).
+fn is_allowed_origin(origin: &HeaderValue, _parts: &axum::http::request::Parts) -> bool {
+    let Ok(s) = origin.to_str() else {
+        return false;
+    };
+    // Tauri v2 webview origins (custom protocol + Windows loopback).
+    if s == "tauri://localhost" || s == "http://tauri.localhost" || s == "https://tauri.localhost"
+    {
+        return true;
+    }
+    let Some(rest) = s
+        .strip_prefix("http://")
+        .or_else(|| s.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    // authority = [userinfo@]host[:port], possibly bracket-qualified IPv6.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        authority
+            .rsplit('@')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
 pub fn router(engine: Arc<Engine>) -> Router {
@@ -84,12 +120,21 @@ pub fn router(engine: Arc<Engine>) -> Router {
         // Step 11: resource leases (locks)
         .route("/api/locks", get(api_locks_list))
         .route("/api/locks/{id}", delete(api_lock_release))
+        // Step 3: Pi RPC bridge (file-editing delegated to the Pi coding agent)
+        .route("/pi/prompt", post(api_pi_prompt))
+        .route("/pi/abort", post(api_pi_abort))
+        .route("/pi/sessions", get(api_pi_sessions))
         // Step 12: one-command project setup
         .route("/api/project/init", post(api_project_init))
         .route("/api/sessions", get(api_sessions))
         .route("/api/sessions/{id}", get(api_session_detail))
         .route("/api/sessions/{id}/activate", post(api_session_activate))
-        .layer(CorsLayer::permissive())
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::predicate(is_allowed_origin))
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
         .with_state(engine)
 }
 
@@ -1262,6 +1307,34 @@ async fn chat_completions(
         )
         .await;
     }
+    // --- Step 3: Pi bridge routing ---
+    // Edit-intent prompts (is_edit_intent) are delegated to the Pi coding agent
+    // instead of the old in-house pipeline. The legacy pipeline stays reachable
+    // through the explicit `/pipeline` prefix.
+    let is_pipeline_override = user_text
+        .trim()
+        .to_lowercase()
+        .starts_with("/pipeline");
+    let is_architect_override = user_text
+        .trim()
+        .to_lowercase()
+        .starts_with("/architect");
+    if !has_client_tools
+        && !is_pipeline_override
+        && !is_architect_override
+        && crate::router::classify(&user_text) != "architect"
+        && is_edit_intent(&user_text)
+    {
+        return crate::pi_bridge::pi_completion(
+            state.clone(),
+            model,
+            user_text,
+            session_id,
+            stream,
+            source,
+        )
+        .await;
+    }
     // Step 12: SimHash semantic response cache (15-min TTL, <5ms, 0 tokens).
     if !has_client_tools {
         let temp = req.get("temperature").and_then(|t| t.as_f64()).unwrap_or(1.0);
@@ -1636,7 +1709,7 @@ async fn stream_response(
     let bus = state.bus.clone();
 
     let stream = async_stream::stream! {
-        let mut pending = String::new();
+        let mut sse = crate::sse::SseParser::new();
         let mut assistant_text = String::new();
         let mut prompt_tokens: i64 = 0;
         let mut completion_tokens: i64 = 0;
@@ -1661,41 +1734,32 @@ async fn stream_response(
             match chunk {
                 Some(Ok(bytes)) => {
                     yield Ok::<Vec<u8>, std::io::Error>(bytes.to_vec());
-                    pending.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(pos) = pending.find('\n') {
-                        let line = pending[..pos].trim().to_string();
-                        pending.drain(..=pos);
-                        if let Some(data) = line.strip_prefix("data: ") {
-                            if data.trim() == "[DONE]" { continue; }
-                            if let Ok(v) = serde_json::from_str::<Value>(data) {
-                                if let Some(c) = v.pointer("/choices/0/delta/content").and_then(|c| c.as_str()) {
-                                    assistant_text.push_str(c);
-                                }
-                                if let Some(tcs) = v.pointer("/choices/0/delta/tool_calls").and_then(|t| t.as_array()) {
-                                    for tc in tcs {
-                                        let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                                        while tool_calls.len() <= idx {
-                                            tool_calls.push((String::new(), String::new(), String::new()));
-                                        }
-                                        if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
-                                            if !id.is_empty() { tool_calls[idx].0 = id.to_string(); }
-                                        }
-                                        if let Some(f) = tc.get("function") {
-                                            if let Some(n) = f.get("name").and_then(|n| n.as_str()) {
-                                                if !n.is_empty() { tool_calls[idx].1 = n.to_string(); }
-                                            }
-                                            if let Some(a) = f.get("arguments").and_then(|a| a.as_str()) {
-                                                tool_calls[idx].2.push_str(a);
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(u) = v.get("usage") {
-                                    prompt_tokens = u.get("prompt_tokens").and_then(|t| t.as_i64()).unwrap_or(prompt_tokens);
-                                    completion_tokens = u.get("completion_tokens").and_then(|t| t.as_i64()).unwrap_or(completion_tokens);
-                                    cached_tokens = u.pointer("/prompt_tokens_details/cached_tokens").and_then(|t| t.as_i64()).unwrap_or(cached_tokens);
-                                }
+                    // Robust SSE accumulation (handles `data:` with/without
+                    // space, multi-line data, CRLF, and the [DONE] sentinel).
+                    for ev in sse.push(&String::from_utf8_lossy(&bytes)) {
+                        match ev {
+                            crate::sse::UpstreamEvent::Content(c) => {
+                                assistant_text.push_str(&c);
                             }
+                            crate::sse::UpstreamEvent::ToolDelta { index, call_id, name, arguments } => {
+                                let idx = index as usize;
+                                while tool_calls.len() <= idx {
+                                    tool_calls.push((String::new(), String::new(), String::new()));
+                                }
+                                if let Some(id) = call_id {
+                                    if !id.is_empty() { tool_calls[idx].0 = id; }
+                                }
+                                if let Some(n) = name {
+                                    if !n.is_empty() { tool_calls[idx].1 = n; }
+                                }
+                                tool_calls[idx].2.push_str(&arguments);
+                            }
+                            crate::sse::UpstreamEvent::Usage { prompt_tokens: p, completion_tokens: c, cached_tokens: ct } => {
+                                if p > 0 { prompt_tokens = p; }
+                                if c > 0 { completion_tokens = c; }
+                                cached_tokens = ct;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1704,6 +1768,18 @@ async fn stream_response(
                     break;
                 }
                 None => break,
+            }
+        }
+        // Flush a trailing SSE block that lacked its blank-line terminator.
+        for ev in sse.finish() {
+            match ev {
+                crate::sse::UpstreamEvent::Content(c) => assistant_text.push_str(&c),
+                crate::sse::UpstreamEvent::Usage { prompt_tokens: p, completion_tokens: c, cached_tokens: ct } => {
+                    if p > 0 { prompt_tokens = p; }
+                    if c > 0 { completion_tokens = c; }
+                    cached_tokens = ct;
+                }
+                _ => {}
             }
         }
 
@@ -1771,7 +1847,7 @@ async fn stream_response(
             let body = Providers::build_body(&model, Value::Array(followup), true, &json!({}));
             if let Ok(resp2) = state.providers.chat_raw(&provider, &body).await {
                 let mut bs2 = resp2.bytes_stream();
-                let mut pending2 = String::new();
+                let mut sse2 = crate::sse::SseParser::new();
                 let stall2 = Providers::chunk_stall_for(&provider.name);
                 loop {
                     let chunk = match tokio::time::timeout(stall2, bs2.next()).await {
@@ -1788,26 +1864,31 @@ async fn stream_response(
                     match chunk {
                         Some(Ok(bytes)) => {
                             yield Ok(bytes.to_vec());
-                            pending2.push_str(&String::from_utf8_lossy(&bytes));
-                            while let Some(pos) = pending2.find('\n') {
-                                let line = pending2[..pos].trim().to_string();
-                                pending2.drain(..=pos);
-                                if let Some(data) = line.strip_prefix("data: ") {
-                                    if data.trim() == "[DONE]" { continue; }
-                                    if let Ok(v) = serde_json::from_str::<Value>(data) {
-                                        if let Some(c) = v.pointer("/choices/0/delta/content").and_then(|c| c.as_str()) {
-                                            assistant_text.push_str(c);
-                                        }
-                                        if let Some(u) = v.get("usage") {
-                                            prompt_tokens = u.get("prompt_tokens").and_then(|t| t.as_i64()).unwrap_or(prompt_tokens);
-                                            completion_tokens = u.get("completion_tokens").and_then(|t| t.as_i64()).unwrap_or(completion_tokens);
-                                        }
+                            for ev in sse2.push(&String::from_utf8_lossy(&bytes)) {
+                                match ev {
+                                    crate::sse::UpstreamEvent::Content(c) => {
+                                        assistant_text.push_str(&c);
                                     }
+                                    crate::sse::UpstreamEvent::Usage { prompt_tokens: p, completion_tokens: c, .. } => {
+                                        if p > 0 { prompt_tokens = p; }
+                                        if c > 0 { completion_tokens = c; }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
                         Some(Err(_)) => break,
                         None => break,
+                    }
+                }
+                for ev in sse2.finish() {
+                    match ev {
+                        crate::sse::UpstreamEvent::Content(c) => assistant_text.push_str(&c),
+                        crate::sse::UpstreamEvent::Usage { prompt_tokens: p, completion_tokens: c, .. } => {
+                            if p > 0 { prompt_tokens = p; }
+                            if c > 0 { completion_tokens = c; }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2593,6 +2674,83 @@ async fn api_board_get(State(state): State<Arc<Engine>>) -> Response {
         "proposed_files": proposed.iter().map(|(id, path, _c, node, _bs, _snap)| json!({ "id": id, "path": path, "node_id": node })).collect::<Vec<_>>()
     }))
     .into_response()
+}
+
+// ================= Pi RPC bridge endpoints (Step 3) =================
+
+/// POST /pi/prompt — run a prompt through the Pi coding agent.
+/// Body: `{ "prompt": "...", "scope": ["pi-acceptance"], "session": "optional-id" }`
+async fn api_pi_prompt(State(state): State<Arc<Engine>>, Json(body): Json<Value>) -> Response {
+    let prompt = body
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if prompt.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "prompt is required");
+    }
+    let scope = body
+        .get("scope")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let session = body
+        .get("session")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let bus = state.bus.clone();
+    let result = crate::pi_bridge::bridge()
+        .run_prompt(&scope, session.as_deref(), &prompt, &mut |ev| {
+            crate::pi_bridge::relay_to_bus(&bus, "pi", &ev);
+        })
+        .await;
+
+    match result {
+        Ok(r) => {
+            state.bus.emit(OrchEvent::ExternalRequestFinished {
+                source: "pi".into(),
+                ok: true,
+                tokens: optimize::estimate_tokens(&r.reply) as i64,
+            });
+            Json(json!({
+                "ok": true,
+                "reply": r.reply,
+                "files": r.files,
+                "session_id": r.session_id
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            state.bus.emit(OrchEvent::ExternalRequestFinished {
+                source: "pi".into(),
+                ok: false,
+                tokens: 0,
+            });
+            error_response(StatusCode::BAD_GATEWAY, &format!("pi bridge failed: {e}"))
+        }
+    }
+}
+
+/// POST /pi/abort — abort the in-flight Pi run.
+async fn api_pi_abort(State(state): State<Arc<Engine>>) -> Response {
+    crate::pi_bridge::bridge().abort().await;
+    state.bus.emit(OrchEvent::Log {
+        level: "pi".into(),
+        message: "abort requested".into(),
+    });
+    Json(json!({ "ok": true })).into_response()
+}
+
+/// GET /pi/sessions — list Pi sessions for this workspace.
+async fn api_pi_sessions(State(_state): State<Arc<Engine>>) -> Response {
+    Json(json!({ "sessions": crate::pi_bridge::list_sessions() })).into_response()
 }
 
 #[cfg(test)]

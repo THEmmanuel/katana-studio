@@ -5,6 +5,7 @@ import StudioCanvas, { type Selection } from "./components/StudioCanvas";
 import RightDrawer from "./components/RightDrawer";
 import PromptBar from "./components/PromptBar";
 import LaunchpadView from "./components/LaunchpadView";
+import ActivityPanel from "./components/ActivityPanel";
 import ProviderVaultModal from "./components/ProviderVaultModal";
 import NodeInspectorModal from "./components/NodeInspectorModal";
 import SessionsTelemetryModal from "./components/SessionsTelemetryModal";
@@ -30,6 +31,8 @@ import type {
   KatanaNodeData,
   ProposedFile,
   SessionDetail,
+  ToolCallLive,
+  FileDiffLive,
 } from "./types";
 
 function formatK(n: number): string {
@@ -64,6 +67,12 @@ export default function App() {
   // Step 12: live Active Locks panel refresh trigger (locksUpdated events).
   const [locksTick, setLocksTick] = useState(0);
 
+  // Step 13: live activity — reasoning stream, native tool calls, file diffs.
+  const [thoughts, setThoughts] = useState<Record<string, string>>({});
+  const [toolCalls, setToolCalls] = useState<ToolCallLive[]>([]);
+  const [fileDiffs, setFileDiffs] = useState<FileDiffLive[]>([]);
+  const [activityOpen, setActivityOpen] = useState(false);
+
   const showSync = (message: string) => {
     setSyncMsg(message);
     window.setTimeout(() => setSyncMsg(null), 5000);
@@ -84,9 +93,52 @@ export default function App() {
               status: `Streaming ${e.tok_s.toFixed(0)} tok/s`,
               tok_s: e.tok_s,
               total_tokens: e.total_tokens,
-              detail: e.delta,
             },
           }));
+          break;
+        case "contentDelta":
+          // Per-token visible text; keep the tail bounded so the node card
+          // stays readable while a long reply streams.
+          setNodeStatus((s) => ({
+            ...s,
+            [e.node_id]: {
+              ...s[e.node_id],
+              status: s[e.node_id]?.status || "Streaming",
+              delta: ((s[e.node_id]?.delta || "") + e.delta).slice(-400),
+            },
+          }));
+          break;
+        case "thought":
+          setThoughts((t) => ({ ...t, [e.node_id]: (t[e.node_id] || "") + e.delta }));
+          break;
+        case "toolCall":
+          setToolCalls((list) => [
+            ...list,
+            { call_id: e.call_id, node_id: e.node_id, name: e.name, arguments: e.arguments, ok: null },
+          ]);
+          break;
+        case "toolResult":
+          setToolCalls((list) =>
+            list.map((c) => (c.call_id === e.call_id ? { ...c, ok: e.ok, summary: e.summary } : c))
+          );
+          break;
+        case "fileDiff":
+          setFileDiffs((list) => [
+            ...list.filter((d) => d.path !== e.path),
+            {
+              node_id: e.node_id,
+              path: e.path,
+              is_new_file: e.is_new_file,
+              before_content: e.before_content,
+              after_content: e.after_content,
+              unified_diff: e.unified_diff,
+            },
+          ]);
+          break;
+        case "pipelineStarted":
+          setThoughts({});
+          setToolCalls([]);
+          setFileDiffs([]);
           break;
         case "wirePulse":
           setWirePulses((w) => ({ ...w, [e.edge_id]: Date.now() }));
@@ -261,6 +313,15 @@ export default function App() {
                 }}
                 onNodeDoubleClick={openInspector}
                 onBreakpointClick={openInspector}
+              />
+            </div>
+            <div className="absolute top-2 right-2 z-30 flex justify-end pointer-events-none">
+              <ActivityPanel
+                thoughts={thoughts}
+                toolCalls={toolCalls}
+                fileDiffs={fileDiffs}
+                open={activityOpen}
+                onToggle={() => setActivityOpen((o) => !o)}
               />
             </div>
             <div className="flex-1 pointer-events-none" />

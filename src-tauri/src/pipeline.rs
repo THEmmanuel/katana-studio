@@ -2,6 +2,7 @@ use crate::context_engine;
 use crate::db::{ProviderRow, UsageRow};
 use crate::events::{EventBus, OrchEvent};
 use crate::git_tracker;
+use crate::harness;
 use crate::providers::Providers;
 use crate::tools;
 use crate::Engine;
@@ -443,6 +444,7 @@ async fn node_attempt(
             crate::optimize::role_max_tokens(role),
         )
         .await
+        .map(|t| t.text)
     } else {
         call_node(engine, p, m, messages.clone(), role, session_id, bus, task).await
     }
@@ -747,10 +749,148 @@ fn extract_tickets(text: &str) -> Vec<Value> {
     Vec::new()
 }
 
-/// Stream a chat completion, emitting TokenDelta events; returns the full text.
-/// Emits a RouteCompleted hop record (provider/model/tokens/latency + task title)
-/// so the monitor and IDE streams attribute every hop to an exact model.
-async fn stream_node(
+/// One streamed assistant turn: visible text plus any tool calls the model
+/// requested, with server-reported usage for attribution.
+#[derive(Debug, Clone, Default)]
+pub struct StreamedTurn {
+    pub text: String,
+    pub tool_calls: Vec<NativeToolCall>,
+    pub finish_reason: Option<String>,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cached_tokens: i64,
+}
+
+/// A tool call parsed out of a stream — either from `delta.tool_calls`
+/// (native OpenAI shape) or a `<tool_call>
+/// served without native tool support).
+#[derive(Debug, Clone)]
+pub struct NativeToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Accumulates `delta.tool_calls` fragments by index until the stream ends.
+#[derive(Default)]
+struct ToolCallAccum {
+    slots: std::collections::BTreeMap<i64, (Option<String>, Option<String>, String)>,
+}
+
+impl ToolCallAccum {
+    fn push(
+        &mut self,
+        index: i64,
+        call_id: Option<String>,
+        name: Option<String>,
+        arguments: String,
+    ) {
+        let slot = self.slots.entry(index).or_default();
+        if slot.0.is_none() {
+            slot.0 = call_id;
+        }
+        if slot.1.is_none() {
+            slot.1 = name;
+        }
+        slot.2.push_str(&arguments);
+    }
+
+    fn finalize(self, turn: &mut StreamedTurn) {
+        for (id, name, args) in self.slots.into_values() {
+            let Some(name) = name.filter(|n| !n.is_empty()) else { continue };
+            let arguments = if args.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&args).unwrap_or_else(|_| Value::String(args))
+            };
+            let call_id = id.unwrap_or_else(|| format!("call_{}", turn.tool_calls.len()));
+            turn.tool_calls.push(NativeToolCall { id: call_id, name, arguments });
+        }
+    }
+}
+
+/// Classify one reasoning-parser revision into bus events / turn state.
+fn route_reasoning(
+    rev: crate::reasoning::ReasoningEvent,
+    turn: &mut StreamedTurn,
+    bus: &EventBus,
+    node_id: &str,
+    tokens: &mut i64,
+    start: &Instant,
+) {
+    use crate::reasoning::ReasoningEvent;
+    match rev {
+        ReasoningEvent::Thought(t) => {
+            bus.emit(OrchEvent::Thought { node_id: node_id.to_string(), delta: t });
+        }
+        ReasoningEvent::Content(v) => {
+            turn.text.push_str(&v);
+            *tokens += 1;
+            let elapsed = start.elapsed().as_secs_f64().max(0.001);
+            bus.emit(OrchEvent::ContentDelta { node_id: node_id.to_string(), delta: v.clone() });
+            bus.emit(OrchEvent::TokenDelta {
+                node_id: node_id.to_string(),
+                delta: v,
+                tok_s: *tokens as f64 / elapsed,
+                total_tokens: *tokens,
+            });
+        }
+        ReasoningEvent::ToolCall(raw) => {
+            if let Some(parsed) = crate::reasoning::parse_xml_tool_call(&raw) {
+                let name = parsed["name"].as_str().unwrap_or("").to_string();
+                if !name.is_empty() {
+                    turn.tool_calls.push(NativeToolCall {
+                        id: format!("xml_{}_{}", node_id, turn.tool_calls.len()),
+                        name,
+                        arguments: parsed["arguments"].clone(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Route one parsed SSE event into the turn accumulator + live bus events.
+/// Shared by every streaming path so `thought` / `contentDelta` / `tokenDelta`
+/// behaviour is identical across architect, reviewer, and swarm workers.
+fn route_upstream(
+    ev: crate::sse::UpstreamEvent,
+    turn: &mut StreamedTurn,
+    rp: &mut crate::reasoning::ReasoningStreamParser,
+    acc: &mut ToolCallAccum,
+    bus: &EventBus,
+    node_id: &str,
+    tokens: &mut i64,
+    start: &Instant,
+) {
+    use crate::sse::UpstreamEvent;
+    match ev {
+        UpstreamEvent::Reasoning(r) => {
+            bus.emit(OrchEvent::Thought { node_id: node_id.to_string(), delta: r });
+        }
+        UpstreamEvent::Content(c) => {
+            for rev in rp.push(&c) {
+                route_reasoning(rev, turn, bus, node_id, tokens, start);
+            }
+        }
+        UpstreamEvent::ToolDelta { index, call_id, name, arguments } => {
+            acc.push(index, call_id, name, arguments);
+        }
+        UpstreamEvent::Usage { prompt_tokens, completion_tokens, cached_tokens } => {
+            turn.prompt_tokens = prompt_tokens;
+            turn.completion_tokens = completion_tokens;
+            turn.cached_tokens = cached_tokens;
+        }
+        UpstreamEvent::Finish(fr) => turn.finish_reason = Some(fr),
+        UpstreamEvent::Done => {}
+    }
+}
+/// Core streaming loop shared by every streamed call: POST the chat body,
+/// parse SSE with `SseParser`, classify text with `ReasoningStreamParser`,
+/// emit live bus events, and return the accumulated turn (visible text +
+/// native tool calls). `extra` carries `max_tokens` and/or the `tools`
+/// schema array.
+async fn stream_turn(
     engine: &Engine,
     provider: &ProviderRow,
     model: &str,
@@ -759,22 +899,19 @@ async fn stream_node(
     bus: &EventBus,
     session_id: &str,
     task: Option<String>,
-    cap: Option<i64>,
-) -> Result<String, String> {
-    // Step 12: strict role max_tokens cap (node config may override upstream).
-    let mut extra = json!({});
-    if let Some(c) = cap {
-        extra["max_tokens"] = json!(c);
-    }
-    let body = Providers::build_body(model, messages, true, &extra);
+    extra: &Value,
+) -> Result<StreamedTurn, String> {
+    let body = Providers::build_body(model, messages, true, extra);
     let resp = engine.providers.chat_raw(provider, &body).await?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("{}: HTTP {}", provider.name, status));
     }
     let mut byte_stream = resp.bytes_stream();
-    let mut full = String::new();
-    let mut pending = String::new();
+    let mut sse = crate::sse::SseParser::new();
+    let mut rp = crate::reasoning::ReasoningStreamParser::new();
+    let mut acc = ToolCallAccum::default();
+    let mut turn = StreamedTurn::default();
     let start = Instant::now();
     let mut tokens = 0i64;
 
@@ -802,52 +939,50 @@ async fn stream_node(
             }
             None => break,
         };
-        pending.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = pending.find('\n') {
-            let line = pending[..pos].trim().to_string();
-            pending.drain(..=pos);
-            if let Some(data) = line.strip_prefix("data: ") {
-                if data.trim() == "[DONE]" {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_str::<Value>(data) {
-                    if let Some(c) = v
-                        .pointer("/choices/0/delta/content")
-                        .and_then(|c| c.as_str())
-                    {
-                        full.push_str(c);
-                        tokens += 1;
-                        let elapsed = start.elapsed().as_secs_f64().max(0.001);
-                        bus.emit(OrchEvent::TokenDelta {
-                            node_id: node_id.to_string(),
-                            delta: c.to_string(),
-                            tok_s: tokens as f64 / elapsed,
-                            total_tokens: tokens,
-                        });
-                    }
-                }
-            }
+        let text = String::from_utf8_lossy(&bytes);
+        for ev in sse.push(&text) {
+            route_upstream(ev, &mut turn, &mut rp, &mut acc, bus, node_id, &mut tokens, &start);
         }
     }
+    // Flush a trailing block that lacked its blank-line terminator, then the
+    // parser tails (an unclosed <think> flushes as thought; <tool_call>
+    // degrades to visible content so malformed blocks are never executed).
+    for ev in sse.finish() {
+        route_upstream(ev, &mut turn, &mut rp, &mut acc, bus, node_id, &mut tokens, &start);
+    }
+    for rev in rp.finish() {
+        route_reasoning(rev, &mut turn, bus, node_id, &mut tokens, &start);
+    }
+    acc.finalize(&mut turn);
 
     let latency = start.elapsed().as_millis() as i64;
-    if aborted && full.trim().is_empty() {
-        // A stall that produced nothing is a failure the caller can fail over from,
-        // not a silently-empty "completed" ticket.
+    if aborted && turn.text.trim().is_empty() && turn.tool_calls.is_empty() {
+        // A stall that produced nothing is a failure the caller can fail over
+        // from, not a silently-empty "completed" ticket.
         return Err(format!(
             "{}: mid-stream stall with no output (node {})",
             provider.name, node_id
         ));
     }
+    let prompt_tokens = if turn.prompt_tokens > 0 {
+        turn.prompt_tokens
+    } else {
+        crate::optimize::estimate_tokens(&turn.text) / 4
+    };
+    let completion = if turn.completion_tokens > 0 {
+        turn.completion_tokens
+    } else {
+        tokens
+    };
     engine.db.log_usage(&UsageRow {
         id: 0,
         session_id: session_id.to_string(),
         provider: provider.name.clone(),
         model: model.to_string(),
         role: "swarm".into(),
-        prompt_tokens: crate::optimize::estimate_tokens(&full) / 4,
-        completion_tokens: tokens,
-        cached_tokens: 0,
+        prompt_tokens,
+        completion_tokens: completion,
+        cached_tokens: turn.cached_tokens,
         tokens_saved: 0,
         cost_usd: 0.0,
         latency_ms: latency,
@@ -857,12 +992,225 @@ async fn stream_node(
         role: "swarm".into(),
         provider: provider.name.clone(),
         model: model.to_string(),
-        tokens,
+        tokens: completion,
         latency_ms: latency,
         cost_usd: 0.0,
         task,
     });
-    Ok(full)
+    Ok(turn)
+}
+
+/// Stream a node call, emitting thought/content/token events as chunks
+/// arrive; returns the accumulated turn (visible text + any tool calls).
+/// Emits a RouteCompleted hop record (provider/model/tokens/latency + task
+/// title) so the monitor and IDE streams attribute every hop to an exact model.
+async fn stream_node(
+    engine: &Engine,
+    provider: &ProviderRow,
+    model: &str,
+    messages: Value,
+    node_id: &str,
+    bus: &EventBus,
+    session_id: &str,
+    task: Option<String>,
+    cap: Option<i64>,
+) -> Result<StreamedTurn, String> {
+    let mut extra = json!({});
+    if let Some(c) = cap {
+        extra["max_tokens"] = json!(c);
+    }
+    stream_turn(engine, provider, model, messages, node_id, bus, session_id, task, &extra).await
+}
+/// Stream a worker turn WITH native tool dispatch: send the harness tool
+/// schemas, execute any requested calls through `harness::tools::dispatch`
+/// (jailed paths, shared ledger, per-ticket write scope), feed results back,
+/// and repeat until the model stops calling tools or the round budget is
+/// exhausted. Returns the final turn plus the workspace-relative paths it
+/// wrote (already on disk — ProjectFolder must not re-scrape them).
+async fn stream_node_with_tools(
+    engine: &Engine,
+    provider: &ProviderRow,
+    model: &str,
+    mut messages: Value,
+    node_id: &str,
+    bus: &EventBus,
+    session_id: &str,
+    task: Option<String>,
+    cap: Option<i64>,
+    jail: &harness::path::PathJail,
+    ledger: &harness::ledger::WorkspaceLedger,
+    allowed: Option<&[String]>,
+) -> Result<(StreamedTurn, Vec<String>), String> {
+    const MAX_TOOL_ROUNDS: usize = 8;
+    let mut written: Vec<String> = Vec::new();
+    let mut last = StreamedTurn::default();
+    for _round in 0..MAX_TOOL_ROUNDS {
+        let mut extra = json!({ "tools": harness::tools::tool_schemas() });
+        if let Some(c) = cap {
+            extra["max_tokens"] = json!(c);
+        }
+        let turn = stream_turn(
+            engine,
+            provider,
+            model,
+            messages.clone(),
+            node_id,
+            bus,
+            session_id,
+            task.clone(),
+            &extra,
+        )
+        .await?;
+        if turn.tool_calls.is_empty() {
+            return Ok((turn, written));
+        }
+        // Assistant message carrying the requested calls (OpenAI shape).
+        let tcs: Vec<Value> = turn
+            .tool_calls
+            .iter()
+            .map(|tc| {
+                json!({
+                    "id": tc.id,
+                    "type": "function",
+                    "function": { "name": tc.name, "arguments": tc.arguments.to_string() },
+                })
+            })
+            .collect();
+        if let Some(arr) = messages.as_array_mut() {
+            arr.push(json!({ "role": "assistant", "content": Value::Null, "tool_calls": tcs }));
+        }
+        let ctx = harness::tools::ToolContext { jail, ledger, allowed };
+        for tc in &turn.tool_calls {
+            bus.emit(OrchEvent::ToolCall {
+                node_id: node_id.to_string(),
+                call_id: tc.id.clone(),
+                name: tc.name.clone(),
+                arguments: tc.arguments.clone(),
+            });
+            let outcome =
+                harness::tools::dispatch(&ctx, node_id, &tc.name, tc.arguments.clone()).await;
+            let summary: String = outcome.output.lines().take(3).collect::<Vec<_>>().join(" · ");
+            bus.emit(OrchEvent::ToolResult {
+                node_id: node_id.to_string(),
+                call_id: tc.id.clone(),
+                name: tc.name.clone(),
+                ok: outcome.ok,
+                summary: truncate_gist(&summary),
+            });
+            if let Some(diff) = &outcome.file_diff {
+                if !written.contains(&diff.path) {
+                    written.push(diff.path.clone());
+                }
+                bus.emit(OrchEvent::FileDiff {
+                    node_id: node_id.to_string(),
+                    path: diff.path.clone(),
+                    is_new_file: diff.is_new_file,
+                    before_content: diff.before_content.clone(),
+                    after_content: diff.after_content.clone(),
+                    unified_diff: diff.unified_diff.clone(),
+                });
+            }
+            if let Some(arr) = messages.as_array_mut() {
+                arr.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": outcome.output,
+                }));
+            }
+        }
+        last = turn;
+    }
+    // Round budget exhausted: return the last turn + everything it wrote.
+    Ok((last, written))
+}
+/// Failover wrapper for worker turns WITH native tool dispatch — same
+/// retry/local-fallback semantics as `call_node_resilient`, but each attempt
+/// runs the tool loop and reports the workspace paths it wrote.
+async fn call_worker_resilient(
+    engine: &Engine,
+    provider: &ProviderRow,
+    model: &str,
+    messages: Value,
+    session_id: &str,
+    node_id: &str,
+    bus: &EventBus,
+    task: Option<String>,
+    jail: &harness::path::PathJail,
+    ledger: &harness::ledger::WorkspaceLedger,
+    allowed: Option<&[String]>,
+) -> Result<(StreamedTurn, Vec<String>), String> {
+    async fn attempt(
+        engine: &Engine,
+        provider: &ProviderRow,
+        model: &str,
+        messages: &Value,
+        session_id: &str,
+        node_id: &str,
+        bus: &EventBus,
+        task: Option<String>,
+        jail: &harness::path::PathJail,
+        ledger: &harness::ledger::WorkspaceLedger,
+        allowed: Option<&[String]>,
+    ) -> Result<(StreamedTurn, Vec<String>), String> {
+        stream_node_with_tools(
+            engine,
+            provider,
+            model,
+            messages.clone(),
+            node_id,
+            bus,
+            session_id,
+            task,
+            crate::optimize::role_max_tokens("swarm"),
+            jail,
+            ledger,
+            allowed,
+        )
+        .await
+    }
+    let err = match attempt(
+        engine, provider, model, &messages, session_id, node_id, bus, task.clone(), jail, ledger, allowed,
+    )
+    .await
+    {
+        Ok(t) => return Ok(t),
+        Err(e) => e,
+    };
+    let class = failover_class(&err);
+    if class.is_none() {
+        return Err(err);
+    }
+    if class == Some("retry") {
+        let backoff = std::env::var("ORCH_FAILOVER_BACKOFF_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3u64);
+        if backoff > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+        }
+        if let Ok(t) = attempt(
+            engine, provider, model, &messages, session_id, node_id, bus, task.clone(), jail, ledger, allowed,
+        )
+        .await
+        {
+            return Ok(t);
+        }
+    }
+    // Cheap local failover keeps the ticket alive at ~$0.
+    match local_fallback(engine, "swarm") {
+        Some((lp, lm)) => {
+            bus.emit(OrchEvent::FailoverTriggered {
+                from: provider.name.clone(),
+                to: lp.name.clone(),
+                reason: format!("node {} tool loop falling back to local {}: {}", node_id, lm, err),
+            });
+            attempt(
+                engine, &lp, &lm, &messages, session_id, node_id, bus, task, jail, ledger, allowed,
+            )
+            .await
+        }
+        None => Err(err),
+    }
 }
 
 /// Non-streaming node call. Logs usage (role + session) so cloud architect /
@@ -1291,6 +1639,14 @@ async fn execute(
     // Step 12: lease guards + merge-base records held until ProjectFolder flush.
     let mut held_guards: Vec<crate::lock_manager::LeaseGuard> = Vec::new();
     let mut held_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Native tool dispatch infrastructure (shared across the whole run): the
+    // jail canonicalizes model-supplied paths against the workspace; the
+    // ledger tracks read/write stamps so concurrent workers see each other's
+    // edits (a stale stamp forces a re-read before editing).
+    let tool_jail = Arc::new(
+        harness::path::PathJail::new(&ws).map_err(|e| format!("workspace jail: {e}"))?,
+    );
+    let tool_ledger = harness::ledger::WorkspaceLedger::default();
     loop {
         round += 1;
         // Step 11: conflict-free execution waves (greedy graph coloring over
@@ -1302,6 +1658,9 @@ async fn execute(
         // Step 13: tickets this round that produced no usable file blocks —
         // they are NOT done and get re-dispatched (bounded by max_rounds).
         let mut round_empty: Vec<String> = Vec::new();
+        // Paths written directly by workers via native tool dispatch this
+        // round (already on disk + ledger-stamped); ProjectFolder skips them.
+        let mut round_tool_written: Vec<String> = Vec::new();
         for (wave_idx, members) in waves.iter().enumerate() {
             let preload = if wave_idx == 0 {
                 String::new()
@@ -1310,7 +1669,7 @@ async fn execute(
             };
             let mut join_set: JoinSet<(
                 String,
-                Result<String, String>,
+                Result<(StreamedTurn, Vec<String>), String>,
                 String,
                 String,
                 usize,
@@ -1387,6 +1746,11 @@ async fn execute(
                  (2) NEW files (not listed under [current file contents]) are emitted whole in a path-tagged fence — ```rust:src/new.rs.\n\
                  (3) Untagged, path-less fences are DISCARDED — nothing is written.\n\
                  (4) Finish your reply with a line starting \"Concluded:\" — one plain-language sentence on what you did and why.",
+            );
+            // Native tool dispatch: the harness exposes jailed file tools for
+            // this worker; the fenced contract above remains the fallback.
+            system_prompt.push_str(
+                "\n\nNative tools are available this run: read_file, write_file, edit_file, list_files, glob_files, grep_files — scoped to this ticket's files. Prefer read_file before editing, then apply changes with edit_file/write_file (workspace-relative paths). If you cannot call tools, the fenced SEARCH/REPLACE contract above remains valid.",
             );
             // Step 11: wave N>0 workers receive prior waves' merged contents.
             if !preload.is_empty() {
@@ -1488,6 +1852,9 @@ async fn execute(
                 .and_then(|a| a.as_str())
                 .unwrap_or("")
                 .to_string();
+            let tool_jail = tool_jail.clone();
+            let tool_ledger = tool_ledger.clone();
+            let allowed_scope: Option<Vec<String>> = Some(ticket_files(ticket));
             join_set.spawn(async move {
                 // Step 12: 20s heartbeat renewal while the worker streams; the
                 // guards themselves are RETURNED to execute() and held alive
@@ -1509,15 +1876,18 @@ async fn execute(
                         }
                     }
                 });
-                let out = call_node_resilient(
-                    &eng, &prov, &model, messages, "swarm", &sid, &node_id, &bus2, true,
+                let out = call_worker_resilient(
+                    &eng, &prov, &model, messages, &sid, &node_id, &bus2,
                     Some(task_label),
+                    &tool_jail, &tool_ledger, allowed_scope.as_deref(),
                 )
                 .await;
                 // Step 12: paired assistant post-process on success.
                 let out = match out {
-                    Ok(text) if !assistant_spec.is_empty() => {
-                        Ok(apply_assistant_spec(&eng, &assistant_spec, text, &bus2, &sid).await)
+                    Ok((mut turn, written)) if !assistant_spec.is_empty() => {
+                        turn.text =
+                            apply_assistant_spec(&eng, &assistant_spec, turn.text, &bus2, &sid).await;
+                        Ok((turn, written))
                     }
                     other => other,
                 };
@@ -1547,9 +1917,14 @@ async fn execute(
                     })
                     .unwrap_or_else(|| "ticket".into())
             };
-            if let Ok((node_id, Ok(text), p, m, idx, guards)) = res {
+            if let Ok((node_id, Ok((turn, written)), p, m, idx, guards)) = res {
                 held_guards.extend(guards);
-                round_outputs.push((idx, text.clone()));
+                round_outputs.push((idx, turn.text.clone()));
+                for w in &written {
+                    if !round_tool_written.contains(w) {
+                        round_tool_written.push(w.clone());
+                    }
+                }
                 let label = hop_label(idx);
                 bus.emit(OrchEvent::NodeStatus {
                     node_id: node_id.clone(),
@@ -1558,8 +1933,8 @@ async fn execute(
                     provider: Some(p.clone()),
                     model: Some(m.clone()),
                 });
-                let n_blocks = parse_code_files(&text).len();
-                if n_blocks == 0 {
+                let n_blocks = parse_code_files(&turn.text).len();
+                if n_blocks == 0 && written.is_empty() {
                     round_empty.push(label.clone());
                 }
                 hops.push(AgentHop {
@@ -1567,18 +1942,23 @@ async fn execute(
                     role: "dev-swarm worker".into(),
                     provider: p,
                     model: m,
-                    did: if n_blocks > 0 {
+                    did: if n_blocks > 0 || !written.is_empty() {
+                        let tool_note = if written.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" + {} native tool write(s)", written.len())
+                        };
                         format!(
-                            "executed {label} — completed with {n_blocks} file block(s) handed to ProjectFolder"
+                            "executed {label} — completed with {n_blocks} file block(s){tool_note} handed to ProjectFolder"
                         )
                     } else {
                         format!(
-                            "executed {label} — completed but produced NO file blocks (text-only reply — nothing was written)"
+                            "executed {label} — completed but produced NO file output (text-only reply — nothing was written)"
                         )
                     },
-                    thought: output_gist(&text),
+                    thought: output_gist(&turn.text),
                 });
-                swarm_outputs.push(text);
+                swarm_outputs.push(turn.text);
             } else if let Ok((node_id, Err(e), p, m, idx, guards)) = res {
                 held_guards.extend(guards);
                 let label = hop_label(idx);
@@ -1720,7 +2100,7 @@ async fn execute(
         // "completed" never sticks on a text-only no-op reply.
         let retry_note = if !round_empty.is_empty() && round < max_rounds {
             Some(format!(
-                "REVISE: these tickets produced NO file blocks (no path-tagged fenced code) and must be redone: {}",
+                "REVISE: these tickets produced NO file output (no tool writes, no path-tagged fenced code) and must be redone: {}",
                 round_empty.join("; ")
             ))
         } else {
@@ -1741,6 +2121,17 @@ async fn execute(
             } else {
                 round_files.push((p, c));
             }
+        }
+        // Native tool writes are already on disk (atomic + harness-verified);
+        // drop scraped duplicates so a fence copy can never clobber a
+        // tool-written file.
+        if !round_tool_written.is_empty() {
+            round_files.retain(|(p, _)| {
+                let key = crate::lock_manager::normalize_file_key(p);
+                !round_tool_written
+                    .iter()
+                    .any(|w| crate::lock_manager::normalize_file_key(w) == key)
+            });
         }
         // Re-staging each round replaces the previous round's proposals.
         if !auto_approve {
@@ -1862,6 +2253,18 @@ async fn execute(
                     proposed_paths.push(path.clone());
                 }
             }
+        }
+        // Native tool writes bypass ProjectFolder (already on disk); count
+        // them in the run summary + git state so the summary stays truthful.
+        if !round_tool_written.is_empty() {
+            for w in &round_tool_written {
+                if !written_paths.contains(w) {
+                    written_paths.push(w.clone());
+                }
+                git_tracker::note_write(&workspace_path, "worker-tools", "native-tool", w);
+            }
+            round_written += round_tool_written.len();
+            round_verified += round_tool_written.len();
         }
         if round_written > 0 || round_proposed > 0 {
             // Refresh the git-backed STATE snapshot after ProjectFolder writes.
@@ -2224,7 +2627,7 @@ async fn apply_assistant_spec(
     )
     .await
     {
-        Ok(a) => format!("{text}\n\n[assistant {model}]\n{a}"),
+        Ok(a) => format!("{text}\n\n[assistant {model}]\n{}", a.text),
         Err(_) => text,
     }
 }
@@ -2818,7 +3221,9 @@ pub async fn rerun_node(
         { "role": "system", "content": format!("Re-run this node. Blueprint context:\n{}", blueprint) },
         { "role": "user", "content": task }
     ]);
-    let out = stream_node(&engine, &prov, &model, messages, node_id, &bus, "", None, None).await?;
+    let out = stream_node(&engine, &prov, &model, messages, node_id, &bus, "", None, None)
+        .await?
+        .text;
     bus.emit(OrchEvent::NodeStatus {
         node_id: node_id.to_string(),
         status: "rerun complete".into(),

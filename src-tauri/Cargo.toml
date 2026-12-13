@@ -57,6 +57,21 @@ windows = { version = "0.52", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
 ] }
+harness-core = "0.1.0"
+harness-read = "0.1.1"
+harness-write = "0.3.0"
+harness-glob = "0.1.1"
+harness-grep = "0.1.1"
+similar = "3.3.0"
+ignore = "0.4.35"
+agent-client-protocol = "5.9.0"
+
+# --- Pre-offline check additions (audit C4/H5/Step 6): Windows \\?\ path
+# canonicalization, atomic writes, cancellation tokens. All versions already
+# pinned in Cargo.lock and vendored under ./vendor, so --offline resolution works.
+dunce = "1.0.5"
+tempfile = "3.27.0"
+tokio-util = { version = "0.7.20", features = ["rt"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"

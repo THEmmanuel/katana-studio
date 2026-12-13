@@ -156,6 +156,43 @@ pub enum OrchEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         task: Option<String>,
     },
+    /// Zero-buffering reasoning telemetry: one delta per upstream
+    /// `reasoning_content` / `<think>` chunk. Rendered into the collapsible
+    /// "Thinking…" section (never persisted to chat history).
+    #[serde(rename = "thought")]
+    Thought { node_id: String, delta: String },
+    /// Per-token visible assistant text (distinct from the throttled
+    /// `tokenDelta` gauge event; the UI appends these, never overwrites).
+    #[serde(rename = "contentDelta")]
+    ContentDelta { node_id: String, delta: String },
+    /// A tool invocation started (native harness tool or forwarded MCP tool).
+    #[serde(rename = "toolCall")]
+    ToolCall {
+        node_id: String,
+        call_id: String,
+        name: String,
+        arguments: Value,
+    },
+    /// A tool invocation completed with its real outcome (never a hardcoded ok).
+    #[serde(rename = "toolResult")]
+    ToolResult {
+        node_id: String,
+        call_id: String,
+        name: String,
+        ok: bool,
+        summary: String,
+    },
+    /// Complete before/after payload for a workspace file mutation, powering
+    /// Cline-style side-by-side diff review without markdown scraping.
+    #[serde(rename = "fileDiff")]
+    FileDiff {
+        node_id: String,
+        path: String,
+        is_new_file: bool,
+        before_content: String,
+        after_content: String,
+        unified_diff: String,
+    },
 }
 
 /// Thin wrapper over a tokio broadcast channel for orchestration events.

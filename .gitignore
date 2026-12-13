@@ -15,6 +15,13 @@ cli-*.txt
 sse-*.log
 swarm1-*.json
 
+# --- offline preparation artifacts (vendored crates, cloned refs, research docs) ---
+vendor/
+src-tauri/vendor/
+.offline_refs/
+OFFLINE_HARNESS_REFERENCE.md
+OFFLINE_EXA_RESEARCH.md
+
 # --- leftover scaffold that is not part of the build ---
 /src/
 

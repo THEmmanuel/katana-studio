@@ -1,0 +1,69 @@
+[package]
+name = "katana"
+version = "0.1.0"
+description = "KATANA Studio - multi-agent LLM orchestration engine"
+edition = "2021"
+
+[lib]
+name = "katana_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[workspace]
+
+[features]
+# Tauri decides between `devUrl` and the embedded `ui/dist` bundle at COMPILE
+# time: without `custom-protocol` its build script emits `cargo:dev=true`, the
+# window points at http://localhost:5173 (the Vite dev server) and the assets
+# are not embedded. Raw `cargo build` / `cargo build --release` invocations (as
+# used by scripts/start-katana-monitor.ps1 and the tasks here) don't add the
+# feature the way the Tauri CLI does, which produced the "can't load" page when
+# the Studio window opened with no dev server running. Enabling it by default
+# makes every build self-contained and offline-capable.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# --- Step 2: orchestration engine ---
+axum = { version = "0.8", features = ["macros", "ws"] }
+tower-http = { version = "0.6", features = ["cors"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+futures = "0.3"
+async-stream = "0.3"
+uuid = { version = "1", features = ["v4"] }
+dotenvy = "0.15"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
+sha2 = "0.10"
+
+# --- Dashboard keyboard: single-keypress tab switching (1-5) ---
+crossterm = "0.28"
+
+# --- Step 10: Desktop & Browser Operator (native Windows input/vision/UIA) ---
+enigo = "0.6"
+screenshots = "0.8"
+uiautomation = "0.26"
+windows = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

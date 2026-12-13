@@ -1,0 +1,37 @@
+# --- build artifacts ---
+node_modules/
+dist/
+target/
+src-tauri/target/
+src-tauri/gen/
+*.local
+
+# --- Katana runtime state & scratch (never publish) ---
+.katana/
+test-ws/
+stitch-code/
+*.log
+cli-*.txt
+sse-*.log
+swarm1-*.json
+
+# --- leftover scaffold that is not part of the build ---
+/src/
+
+# --- orphaned root prototype crate (real product lives in src-tauri/) ---
+/Cargo.toml
+/Cargo.lock
+
+# --- secrets, local data & credentials (never publish) ---
+.env
+.env.*
+*.db
+*.db-journal
+*.sqlite
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*
+provider_urls_backup.json
+
